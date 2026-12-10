@@ -14,6 +14,9 @@ TEST_MONGODB_URI = os.getenv("TEST_MONGODB_URI")
 os.environ["MONGODB_URI"] = TEST_MONGODB_URI or "mongodb://localhost:27017"
 os.environ["MONGODB_DB"] = "void_forge_test"
 os.environ["ADMIN_API_KEY"] = "test-admin-key"
+os.environ["IMAGE_PROVIDERS"] = "huggingface"  # no real network calls in tests
+os.environ.pop("CLOUDFLARE_ACCOUNT_ID", None)
+os.environ.pop("CLOUDFLARE_API_TOKEN", None)
 os.environ.pop("RENDER_EXTERNAL_URL", None)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))

@@ -86,7 +86,7 @@ async def generate(request: GenerateRequest):
     prompt = request.prompt
 
     try:
-        result = await asyncio.wait_for(generate_creature(prompt), timeout=75)
+        result = await asyncio.wait_for(generate_creature(prompt), timeout=95)
     except asyncio.TimeoutError:
         raise HTTPException(status_code=504, detail="Generation timed out.")
     except ValueError as e:

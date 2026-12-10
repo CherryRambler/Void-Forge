@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 import re
@@ -6,6 +7,9 @@ import random
 from io import BytesIO
 
 from typing import Optional
+from urllib.parse import quote
+
+import httpx
 
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
@@ -43,7 +47,7 @@ RARITY_TIERS = ["Common", "Rare", "Epic", "Legendary"]
 # working when a model moves between providers.
 HF_IMAGE_MODEL = os.getenv("HF_IMAGE_MODEL", "black-forest-labs/FLUX.1-schnell")
 HF_PROVIDER    = os.getenv("HF_PROVIDER", "auto")
-HF_TIMEOUT     = 50.0   # keep below the 75s limit on the whole /generate request
+HF_TIMEOUT     = 40.0
 
 IMAGE_STYLE_PREFIX = (
     "pixel art sprite, 16-bit, retro game, sharp edges, no blur, "
@@ -99,6 +103,117 @@ async def generate_image_huggingface(prompt: str) -> bytes:
         raise
     except Exception as e:
         raise ImageGenerationError(_describe_hf_error(e)) from e
+
+
+# ---------------------------------------------------------------------------
+# IMAGE GENERATION — Cloudflare Workers AI (free daily allowance)
+# ---------------------------------------------------------------------------
+
+CF_ACCOUNT_ID  = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+CF_API_TOKEN   = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+CF_IMAGE_MODEL = os.getenv("CLOUDFLARE_IMAGE_MODEL", "@cf/black-forest-labs/flux-1-schnell")
+
+
+async def generate_image_cloudflare(prompt: str) -> bytes:
+    """FLUX.1-schnell on Cloudflare Workers AI (returns JPEG bytes)."""
+    if not (CF_ACCOUNT_ID and CF_API_TOKEN):
+        raise ImageGenerationError("Cloudflare is not configured.")
+
+    url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/{CF_IMAGE_MODEL}"
+    async with httpx.AsyncClient(timeout=40.0) as client:
+        r = await client.post(
+            url,
+            headers={"Authorization": f"Bearer {CF_API_TOKEN}"},
+            json={"prompt": IMAGE_STYLE_PREFIX + prompt, "steps": 4},
+        )
+    if r.status_code in (401, 403):
+        raise ImageGenerationError(f"Cloudflare rejected the API token ({r.status_code}).")
+    if r.status_code == 429:
+        raise ImageGenerationError("Cloudflare free daily allowance is used up (429).")
+    if r.status_code != 200:
+        raise ImageGenerationError(f"Cloudflare error ({r.status_code}): {r.text[:200]}")
+
+    b64 = (r.json().get("result") or {}).get("image")
+    if not b64:
+        raise ImageGenerationError("Cloudflare returned no image.")
+    return base64.b64decode(b64)
+
+
+# ---------------------------------------------------------------------------
+# IMAGE GENERATION — Pollinations.ai (free, no account or key)
+# ---------------------------------------------------------------------------
+# Anonymous requests are rate limited and get a small "pollinations.ai" logo.
+
+POLLINATIONS_URL = "https://image.pollinations.ai/prompt/"
+
+
+async def generate_image_pollinations(prompt: str) -> bytes:
+    params = {
+        "width": 1024, "height": 1024, "model": "flux",
+        "nologo": "true", "seed": random.randint(1, 2**31 - 1),
+    }
+    url = POLLINATIONS_URL + quote(IMAGE_STYLE_PREFIX + prompt, safe="")
+    async with httpx.AsyncClient(timeout=45.0, follow_redirects=True) as client:
+        r = await client.get(url, params=params)
+    if r.status_code == 429:
+        raise ImageGenerationError("Pollinations rate limit reached (429). Try again in a minute.")
+    if r.status_code != 200:
+        raise ImageGenerationError(f"Pollinations error ({r.status_code}).")
+    if not r.headers.get("content-type", "").startswith("image/"):
+        raise ImageGenerationError("Pollinations did not return an image.")
+    return r.content
+
+
+# ---------------------------------------------------------------------------
+# IMAGE PROVIDER CHAIN
+# ---------------------------------------------------------------------------
+# Providers are tried in order until one returns an image. Override with e.g.
+#   IMAGE_PROVIDERS=cloudflare,huggingface,pollinations
+# Cloudflare is skipped automatically when it isn't configured.
+
+_IMAGE_PROVIDERS = {
+    "cloudflare":   ("Cloudflare",   lambda p: generate_image_cloudflare(p)),
+    "huggingface":  ("Hugging Face", lambda p: generate_image_huggingface(p)),
+    "pollinations": ("Pollinations", lambda p: generate_image_pollinations(p)),
+}
+IMAGE_TIME_BUDGET = 80.0   # seconds for all providers together
+
+
+def _image_provider_order() -> list[str]:
+    names = os.getenv("IMAGE_PROVIDERS", "cloudflare,huggingface,pollinations")
+    order = [n.strip().lower() for n in names.split(",") if n.strip().lower() in _IMAGE_PROVIDERS]
+    if not (CF_ACCOUNT_ID and CF_API_TOKEN):
+        order = [n for n in order if n != "cloudflare"]
+    return order
+
+
+async def generate_image(prompt: str) -> tuple[bytes, str]:
+    """Try each provider in turn. Returns (image_bytes, provider_label)."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + IMAGE_TIME_BUDGET
+    errors = []
+
+    for name in _image_provider_order():
+        label, fn = _IMAGE_PROVIDERS[name]
+        remaining = deadline - loop.time()
+        if remaining < 5:
+            errors.append(f"{label}: skipped (out of time)")
+            continue
+        try:
+            print(f"  Trying image provider: {label}")
+            data = await asyncio.wait_for(fn(prompt), timeout=remaining)
+            if not data:
+                raise ImageGenerationError("empty response")
+            return data, label
+        except asyncio.TimeoutError:
+            errors.append(f"{label}: timed out")
+        except ImageGenerationError as e:
+            errors.append(f"{label}: {e}")
+        except Exception as e:
+            errors.append(f"{label}: {_describe_hf_error(e) if name == 'huggingface' else type(e).__name__}")
+        print(f"  {errors[-1]}")
+
+    raise ImageGenerationError(" | ".join(errors) or "No image providers are enabled.")
 
 
 # ---------------------------------------------------------------------------
@@ -421,15 +536,13 @@ def normalize_lore(raw, prompt: str = "") -> dict:
 async def _safe_generate_image(prompt: str) -> tuple[bytes, Optional[str]]:
     """Returns (image_bytes, error_message). On failure, a placeholder image."""
     try:
-        print(f"Generating image ({HF_IMAGE_MODEL} via provider '{HF_PROVIDER}')...")
-        result = await generate_image_huggingface(prompt)
-        print("Image generated successfully.")
+        print("Generating image...")
+        result, provider = await generate_image(prompt)
+        print(f"Image generated successfully ({provider}).")
         return result, None
     except Exception as e:
-        reason = str(e) if isinstance(e, ImageGenerationError) else _describe_hf_error(e)
+        reason = str(e) if isinstance(e, ImageGenerationError) else repr(e)
         print(f"Image failed: {reason}")
-        if e.__cause__ is not None:
-            print(f"  Cause: {e.__cause__!r}")
         print("Using fallback image.")
         return generate_fallback_image(), reason
 

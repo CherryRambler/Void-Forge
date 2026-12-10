@@ -5,7 +5,7 @@ A full-stack web application that generates fantastical creatures using AI. Crea
 ## ✨ Features
 
 - **AI-Powered Lore** — Generates unique creature titles, backstories, abilities, weaknesses, and rarity via OpenRouter free LLMs
-- **AI-Powered Images** — Generates pixel-art creature images via Hugging Face FLUX.1-schnell
+- **AI-Powered Images** — Generates pixel-art creature images with FLUX.1-schnell, falling back across Cloudflare Workers AI, Hugging Face and Pollinations.ai
 - **Parallel Generation** — Image and lore are generated simultaneously for maximum speed
 - **Persistent Storage** — Creatures are saved in MongoDB Atlas (free tier), so they survive restarts and redeploys
 - **Creature Gallery** — Browse every creature ever summoned, newest first
@@ -191,7 +191,7 @@ Tests use the `void_forge_test` database and wipe it before every test, so never
 | Task | Provider | Model |
 |------|----------|-------|
 | Lore generation | OpenRouter | `meta-llama/llama-3.3-70b-instruct:nitro`, with free fallbacks |
-| Image generation | Hugging Face Inference Providers | `black-forest-labs/FLUX.1-schnell` |
+| Image generation | Cloudflare Workers AI → Hugging Face → Pollinations.ai | FLUX.1-schnell (Pollinations' free tier may use another model) |
 
 ### OpenRouter Fallback Chain
 Each model gets 10 seconds. If one is slow, rate-limited or unavailable, the backend tries the next:
@@ -205,19 +205,33 @@ Each model gets 10 seconds. If one is slow, rate-limited or unavailable, the bac
 The models are listed in `OPENROUTER_MODELS` in `backend/generation.py`.
 
 ### Image Generation
-Images are generated with the `huggingface_hub` client using `provider="auto"`, so Hugging Face routes each request to whichever provider currently serves FLUX.1-schnell. You can override the model or provider with the `HF_IMAGE_MODEL` and `HF_PROVIDER` environment variables.
+Image providers are tried in order until one returns an image:
 
-If image generation fails, the creature is still created with a placeholder image, and the app shows a warning with the reason:
+| Order | Provider | Cost | Setup |
+|---|---|---|---|
+| 1 | **Cloudflare Workers AI** (FLUX.1-schnell) | Free daily allowance | `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN` (skipped if not set) |
+| 2 | **Hugging Face** Inference Providers (FLUX.1-schnell) | Small free monthly credits | `HF_API_KEY` |
+| 3 | **Pollinations.ai** | Free, no account | None. Anonymous use is rate-limited and adds a small "pollinations.ai" logo |
+
+Change the order or drop providers with `IMAGE_PROVIDERS` (e.g. `IMAGE_PROVIDERS=cloudflare,pollinations`). For Hugging Face you can also set `HF_IMAGE_MODEL` and `HF_PROVIDER`.
+
+**Setting up Cloudflare (recommended, gives logo-free FLUX images):**
+1. Create a free account at [dash.cloudflare.com](https://dash.cloudflare.com).
+2. Copy your **Account ID** (shown in the dashboard URL and on the Workers AI page).
+3. **My Profile → API Tokens → Create Token**, then use the **Workers AI** template.
+4. Set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` on Render.
+
+If every provider fails, the creature is still created with a placeholder image, and the app shows a warning listing each provider's error. Common Hugging Face errors:
 
 | Message mentions | What to do |
 |---|---|
 | `401` / API key | `HF_API_KEY` is wrong or missing on the server |
 | `403` / permission | Create a token with **Make calls to Inference Providers** enabled |
-| `402` / credits | Free monthly Inference Providers credits are used up. Wait for the reset or add billing on Hugging Face |
+| `402` / credits | Free monthly credits are used up. Other providers take over; or wait for the reset / add billing |
 | `404` / not available | The model isn't served by the chosen provider. Set `HF_PROVIDER=auto` or pick another model |
 | `429` / `503` | Rate limit or model warming up. Try again shortly |
 
-The full error is also printed in the backend logs (e.g. Render's **Logs** tab).
+The backend logs (e.g. Render's **Logs** tab) show which provider produced each image.
 
 ## ☁️ Deployment
 
@@ -237,6 +251,8 @@ MONGODB_URI        = mongodb+srv://USER:PASSWORD@cluster0.xxxxx.mongodb.net/
 MONGODB_DB         = void_forge
 CORS_ORIGINS       = https://void-forge-zeta.vercel.app
 ADMIN_API_KEY      = (optional, enables DELETE)
+CLOUDFLARE_ACCOUNT_ID = (optional, see Image Generation)
+CLOUDFLARE_API_TOKEN  = (optional)
 ```
 
 Remember to allow `0.0.0.0/0` under **Network Access** in Atlas, or Render can't connect.
@@ -272,6 +288,7 @@ VITE_API_URL = https://void-forge.onrender.com
 - **Security.** Deleting a creature requires the `X-Admin-Key` header matching `ADMIN_API_KEY`, and deleting is disabled when it isn't set. Allowed CORS origins come from `CORS_ORIGINS`.
 - **API.** `thumb_url` and `full_url` are now filled in.
 - **Image generation fix.** Images now go through Hugging Face Inference Providers with automatic provider routing, instead of a fixed endpoint that stopped serving the model. When generation fails, a valid placeholder is shown (the old fallback was a corrupt PNG that showed as a broken image), and the reason appears as a warning in the app.
+- **Image fallbacks.** When Hugging Face's free credits run out, images now come from Cloudflare Workers AI (if configured) or Pollinations.ai instead of a placeholder.
 - **Deploy safety.** A missing or unreachable database no longer stops the backend from starting (which made Render silently keep the previous version). It falls back to in-memory storage, and `/health` shows the database status and live commit.
 - **Tooling.** Added pytest API tests and fixed `run_backend.bat`, which didn't start the server. The keep-alive ping now runs only on Render.
 
