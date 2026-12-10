@@ -46,9 +46,12 @@ def is_valid_image(image_bytes: bytes) -> bool:
 
 def process_creature_images(raw_image_bytes: bytes) -> dict:
     """
-    Processes raw image bytes and returns:
-      - full_b64:  1024x1024 PNG (optimized full image)
-      - thumb_b64: 512x512 PNG (thumbnail)
+    Processes raw image bytes and returns raw WebP bytes:
+      - full:  1024x1024 WebP (quality 90)
+      - thumb: 512x512 WebP (quality 85)
+
+    WebP is roughly 5x smaller than PNG here, which matters on the
+    512 MB MongoDB Atlas free tier where images live in the database.
 
     Uses NEAREST scaling to preserve pixel-art sharpness.
     Falls back to original image if PIL is unavailable or bytes are corrupt.
@@ -60,13 +63,11 @@ def process_creature_images(raw_image_bytes: bytes) -> dict:
     # Validate before doing anything — catches broken PNG errors
     if not is_valid_image(raw_image_bytes):
         print("Image validation failed: not a valid PNG or JPEG. Using fallback.")
-        b64 = encode_base64(raw_image_bytes)
-        return {"full_b64": b64, "thumb_b64": b64}
+        return {"full": raw_image_bytes, "thumb": raw_image_bytes}
 
     # If PIL is not installed → return as-is
     if not HAS_PIL:
-        b64 = encode_base64(raw_image_bytes)
-        return {"full_b64": b64, "thumb_b64": b64}
+        return {"full": raw_image_bytes, "thumb": raw_image_bytes}
 
     try:
         img = Image.open(BytesIO(raw_image_bytes))
@@ -74,9 +75,9 @@ def process_creature_images(raw_image_bytes: bytes) -> dict:
         # Force-load to catch truncated/corrupt files early
         img.load()
 
-        # Ensure RGBA for consistency
-        if img.mode != "RGBA":
-            img = img.convert("RGBA")
+        # Creatures are drawn on a black background — no alpha needed
+        if img.mode != "RGB":
+            img = img.convert("RGB")
 
         # NEAREST resampling preserves pixel-art sharpness
         resample = Image.Resampling.NEAREST
@@ -87,20 +88,18 @@ def process_creature_images(raw_image_bytes: bytes) -> dict:
         buf_full  = BytesIO()
         buf_thumb = BytesIO()
 
-        full_img.save(buf_full,   format="PNG", compress_level=1)
-        thumb_img.save(buf_thumb, format="PNG", compress_level=1)
+        full_img.save(buf_full,   format="WEBP", quality=90, method=4)
+        thumb_img.save(buf_thumb, format="WEBP", quality=85, method=4)
 
         return {
-            "full_b64":  encode_base64(buf_full.getvalue()),
-            "thumb_b64": encode_base64(buf_thumb.getvalue()),
+            "full":  buf_full.getvalue(),
+            "thumb": buf_thumb.getvalue(),
         }
 
     except UnidentifiedImageError:
         print("PIL could not identify image format. Using fallback.")
-        b64 = encode_base64(raw_image_bytes)
-        return {"full_b64": b64, "thumb_b64": b64}
+        return {"full": raw_image_bytes, "thumb": raw_image_bytes}
 
     except Exception as e:
         print(f"Image processing failed: {e}")
-        b64 = encode_base64(raw_image_bytes)
-        return {"full_b64": b64, "thumb_b64": b64}
+        return {"full": raw_image_bytes, "thumb": raw_image_bytes}

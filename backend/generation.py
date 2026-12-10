@@ -312,13 +312,73 @@ async def generate_creature(prompt: str) -> dict:
         images = process_creature_images(image_bytes)
     except Exception as e:
         print(f"Image processing failed: {e}")
-        b64 = base64.b64encode(image_bytes).decode("utf-8")
-        images = {"full_b64": b64, "thumb_b64": b64}
+        images = {"full": image_bytes, "thumb": image_bytes}
 
     return {
-        "lore":   lore,
+        "lore":   normalize_lore(lore, prompt),
         "images": images
     }
+
+
+# ---------------------------------------------------------------------------
+# LORE NORMALIZATION — never trust LLM output shape
+# ---------------------------------------------------------------------------
+
+_LORE_TEXT_LIMITS = {
+    "title": 255, "subtitle": 255,
+    "backstory": 4000, "weakness": 2000, "ability": 2000,
+}
+
+
+def _clean_text(value, limit: int, default: str = "") -> str:
+    if value is None or isinstance(value, (dict, list)):
+        return default
+    text = str(value).strip()
+    return text[:limit] if text else default
+
+
+def _clean_stat(value, default: int = 50) -> int:
+    try:
+        n = int(round(float(str(value).strip().rstrip("%"))))
+    except (TypeError, ValueError):
+        return default
+    return max(0, min(100, n))
+
+
+def _clean_rarity(value) -> str:
+    text = str(value or "").strip().lower()
+    for tier in RARITY_TIERS:
+        if text == tier.lower():
+            return tier
+    # "Very Rare", "Legendary!" etc. — pick the highest tier mentioned
+    for tier in reversed(RARITY_TIERS):
+        if tier.lower() in text:
+            return tier
+    return "Common"
+
+
+def normalize_lore(raw, prompt: str = "") -> dict:
+    """
+    Coerce whatever the LLM returned into the exact shape the DB and API
+    expect: bounded strings, a valid rarity tier, and integer stats 0-100.
+    Missing pieces are filled from the fallback lore.
+    """
+    if not isinstance(raw, dict):
+        raw = {}
+    fallback = generate_fallback_lore(prompt)
+
+    lore = {
+        field: _clean_text(raw.get(field), limit, fallback[field])
+        for field, limit in _LORE_TEXT_LIMITS.items()
+    }
+    lore["rarity"] = _clean_rarity(raw.get("rarity"))
+
+    stats = raw.get("stats") if isinstance(raw.get("stats"), dict) else {}
+    lore["stats"] = {
+        key: _clean_stat(stats.get(key), fallback["stats"][key])
+        for key in ("intensity", "stealth", "rift_affinity")
+    }
+    return lore
 
 
 async def _safe_generate_image(prompt: str) -> bytes:
@@ -356,5 +416,5 @@ if __name__ == "__main__":
     print("\n=== LORE RESULT ===")
     print(json.dumps(result["lore"], indent=2))
 
-    print("\n=== IMAGE (base64 preview, first 80 chars) ===")
-    print(result["images"].get("full_b64", "")[:80], "...")
+    print("\n=== IMAGE ===")
+    print(f"full: {len(result['images']['full'])} bytes, thumb: {len(result['images']['thumb'])} bytes")

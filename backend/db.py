@@ -1,163 +1,104 @@
-from datetime import datetime, timezone
-import uuid
+"""
+MongoDB storage (PyMongo's native async API).
+
+Configure with:
+    MONGODB_URI=mongodb+srv://USER:PASSWORD@cluster0.xxxxx.mongodb.net/
+    MONGODB_DB=void_forge
+
+Each creature is one document whose _id is the creature_id. Image bytes are
+stored in the same document (BSON binary) and are only loaded by the
+image endpoints; list/detail queries exclude them with a projection.
+"""
+import os
+from typing import Optional
+
+import certifi
+from dotenv import load_dotenv
+from pymongo import AsyncMongoClient, DESCENDING
+
+load_dotenv()
+
+MONGODB_URI = os.getenv("MONGODB_URI", "mongodb://localhost:27017")
+MONGODB_DB  = os.getenv("MONGODB_DB", "void_forge")
+
+IMAGE_FIELDS = ("full_image", "thumb_image")
+_NO_IMAGES   = {field: 0 for field in IMAGE_FIELDS}
+
+_client: Optional[AsyncMongoClient] = None
+_collection = None
 
 
-# In-memory storage
-_creatures = []
+def get_collection():
+    if _collection is None:
+        raise RuntimeError("Database not initialised — call init_db() first.")
+    return _collection
 
 
-# ---------------------------------------------------------------------------
-# Cursor (mimics MongoDB async cursor)
-# ---------------------------------------------------------------------------
-
-class MockCursor:
-    def __init__(self, data):
-        self._data = data
-        self._skip_val  = 0
-        self._limit_val = None
-        self._index     = 0          # used by __anext__
-        self._resolved  = False      # marks when slicing is done
-
-    def sort(self, field, direction):
-        if field == "created_at":
-            self._data.sort(
-                key=lambda x: x.get("created_at", datetime.min),
-                reverse=(direction == -1)
-            )
-        return self
-
-    def skip(self, count):
-        self._skip_val = max(count, 0)
-        return self
-
-    def limit(self, count):
-        self._limit_val = max(count, 0)
-        return self
-
-    def _resolve(self):
-        """Apply skip/limit once, right before iteration starts."""
-        if not self._resolved:
-            data = self._data[self._skip_val:]
-            if self._limit_val is not None:
-                data = data[:self._limit_val]
-            self._data     = data
-            self._resolved = True
-
-    # ✅ FIX: async iterator support — required for `async for doc in cursor`
-    def __aiter__(self):
-        self._resolve()
-        self._index = 0
-        return self
-
-    async def __anext__(self):
-        if self._index >= len(self._data):
-            raise StopAsyncIteration
-        item = self._data[self._index]
-        self._index += 1
-        return item
-
-    async def to_list(self, length=None):
-        self._resolve()
-        if length is not None:
-            return self._data[:length]
-        return self._data
+def set_collection(collection) -> None:
+    """Swap in another collection (used by the tests)."""
+    global _collection
+    _collection = collection
 
 
-# ---------------------------------------------------------------------------
-# Collection (Mock MongoDB)
-# ---------------------------------------------------------------------------
+async def init_db() -> None:
+    """Connect, verify the connection, and make sure indexes exist."""
+    global _client
 
-class MockCollection:
+    if _collection is None:
+        options = {
+            "tz_aware": True,                    # datetimes come back as UTC-aware
+            "serverSelectionTimeoutMS": 10_000,  # fail fast if Atlas is unreachable
+        }
+        if MONGODB_URI.startswith("mongodb+srv://"):
+            options["tlsCAFile"] = certifi.where()  # avoids missing-CA errors on some hosts
 
-    async def insert_one(self, doc):
-        doc = dict(doc)
-        doc.setdefault("creature_id", str(uuid.uuid4()))
-        doc.setdefault("created_at", datetime.now(timezone.utc))
-        _creatures.append(doc)
-        return {"inserted_id": doc["creature_id"]}
+        _client = AsyncMongoClient(MONGODB_URI, **options)
+        await _client.admin.command("ping")
+        set_collection(_client[MONGODB_DB]["creatures"])
 
-    async def count_documents(self, query=None):
-        return len(_creatures)
+    await get_collection().create_index([("created_at", DESCENDING)])
 
-    def find(self, query=None, projection=None):
-        data_copy = [dict(c) for c in _creatures]
 
-        if projection:
-            projected = []
-            for d in data_copy:
-                projected.append(_apply_projection(d, projection))
-            data_copy = projected
-
-        return MockCursor(data_copy)
-
-    async def find_one(self, query, projection=None):
-        cid = query.get("creature_id")
-
-        for c in _creatures:
-            if c.get("creature_id") == cid:
-                d = dict(c)
-                if projection:
-                    return _apply_projection(d, projection)
-                return d
-
-        return None
-
-    # ✅ FIX: delete_one added — required by DELETE /creatures/{id} in main.py
-    async def delete_one(self, query):
-        cid = query.get("creature_id")
-
-        for i, c in enumerate(_creatures):
-            if c.get("creature_id") == cid:
-                _creatures.pop(i)
-                return _DeleteResult(deleted_count=1)
-
-        return _DeleteResult(deleted_count=0)
-
-    async def create_index(self, *args, **kwargs):
-        pass  # no-op for mock
+async def close_db() -> None:
+    global _client
+    if _client is not None:
+        await _client.close()
+        _client = None
+    set_collection(None)
 
 
 # ---------------------------------------------------------------------------
-# Projection helper  (fixes find_one include/exclude logic)
+# Queries
 # ---------------------------------------------------------------------------
 
-def _apply_projection(doc: dict, projection: dict) -> dict:
-    """
-    Mimics MongoDB projection:
-    - {field: 1} → include only those fields (plus creature_id always)
-    - {field: 0} → exclude those fields, keep the rest
-    """
-    include_fields = {k for k, v in projection.items() if v == 1}
-    exclude_fields = {k for k, v in projection.items() if v == 0}
-
-    if include_fields:
-        # Include mode — always keep creature_id for lookups
-        include_fields.add("creature_id")
-        return {k: v for k, v in doc.items() if k in include_fields}
-
-    if exclude_fields:
-        # Exclude mode
-        return {k: v for k, v in doc.items() if k not in exclude_fields}
-
-    return doc
+async def insert_creature(doc: dict) -> None:
+    await get_collection().insert_one(doc)
 
 
-# ---------------------------------------------------------------------------
-# Delete result wrapper
-# ---------------------------------------------------------------------------
-
-class _DeleteResult:
-    def __init__(self, deleted_count: int):
-        self.deleted_count = deleted_count
-
-
-# ---------------------------------------------------------------------------
-# Mock DB instance
-# ---------------------------------------------------------------------------
-
-creatures_collection = MockCollection()
+async def list_creatures(limit: int, skip: int) -> tuple[list[dict], int]:
+    """Newest first, without image bytes."""
+    coll = get_collection()
+    cursor = (
+        coll.find({}, _NO_IMAGES)
+        .sort([("created_at", DESCENDING), ("_id", DESCENDING)])
+        .skip(skip)
+        .limit(limit)
+    )
+    docs  = [doc async for doc in cursor]
+    total = await coll.count_documents({})
+    return docs, total
 
 
-async def ensure_indexes():
-    """No-op for mock DB."""
-    pass
+async def get_creature(creature_id: str) -> Optional[dict]:
+    return await get_collection().find_one({"_id": creature_id}, _NO_IMAGES)
+
+
+async def get_image(creature_id: str, kind: str) -> Optional[bytes]:
+    field = "full_image" if kind == "full" else "thumb_image"
+    doc = await get_collection().find_one({"_id": creature_id}, {field: 1})
+    return bytes(doc[field]) if doc and doc.get(field) else None
+
+
+async def delete_creature(creature_id: str) -> bool:
+    result = await get_collection().delete_one({"_id": creature_id})
+    return result.deleted_count > 0
