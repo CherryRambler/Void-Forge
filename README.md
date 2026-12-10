@@ -7,12 +7,15 @@ A full-stack web application that generates fantastical creatures using AI. Crea
 - **AI-Powered Lore** — Generates unique creature titles, backstories, abilities, weaknesses, and rarity via OpenRouter free LLMs
 - **AI-Powered Images** — Generates pixel-art creature images via Hugging Face FLUX.1-schnell
 - **Parallel Generation** — Image and lore are generated simultaneously for maximum speed
-- **Creature Gallery** — Browse and explore all previously generated creatures
+- **Persistent Storage** — Creatures are saved in MongoDB Atlas (free tier), so they survive restarts and redeploys
+- **Creature Gallery** — Browse every creature ever summoned, newest first
 - **Rarity System** — Creatures are classified as Common, Rare, Epic, or Legendary
+- **Collectible Cards** — Download any creature as a shareable PNG card
 - **Responsive Design** — Works seamlessly on desktop and mobile devices
 - **Graceful Fallbacks** — If any API fails, the app continues working with intelligent prompt-aware fallback lore
-- **Keep-Alive Ping** — Backend pings itself every 14 minutes to prevent Render free tier cold starts
-- **RESTful API** — Full CRUD endpoints for creatures and image serving
+- **Validated AI Output** — Lore from the LLM is cleaned up before saving (valid rarity, stats clamped to 0–100), so a malformed reply can't break the gallery
+- **Keep-Alive Ping** — On Render, the backend pings itself every 14 minutes to prevent free tier cold starts
+- **RESTful API** — Endpoints to create, list, fetch and (admin-only) delete creatures, plus cached image serving
 
 ## 🌐 Live Demo
 
@@ -31,23 +34,28 @@ A full-stack web application that generates fantastical creatures using AI. Crea
 - **Vite** — Lightning-fast build tool and dev server
 - **Tailwind CSS** — Utility-first CSS framework
 - **PostCSS** — CSS processing
+- **Framer Motion** — Gallery animations
+- **Axios** — API requests
+- **html2canvas** — Renders downloadable creature cards
+- **react-hot-toast** — Notifications
 - **ESLint** — Code quality
 
 ### Backend
-- **Python 3.8+** — Core server language
+- **Python 3.9+** — Core server language
 - **FastAPI** — Modern async web framework
 - **OpenRouter API** — LLM routing for creature lore generation (free tier)
 - **Hugging Face Inference API** — Image generation via FLUX.1-schnell (free)
-- **Pillow** — Image processing and resizing
+- **Pillow** — Image processing, resizing and WebP compression
 - **Pydantic v2** — Data validation and models
-- **MongoDB Atlas** (free M0 tier) + **PyMongo async** — Persistent storage for creatures and their images
+- **MongoDB Atlas** (free M0 tier) + **PyMongo** (native async client) — Persistent storage for creatures and their images
+- **pytest** + **mongomock** — API tests
 - **Uvicorn** — ASGI server
 - **httpx** — Async HTTP client for API calls and keep-alive pings
 
 ## 📁 Project Structure
 
 ```
-creature-generator/
+Void-Forge/
 ├── frontend/                   # React + Vite frontend
 │   ├── src/
 │   │   ├── components/        # Reusable React components
@@ -60,20 +68,22 @@ creature-generator/
 └── backend/                    # Python FastAPI backend
     ├── main.py                # FastAPI app + all endpoints + keep-alive
     ├── models.py              # Pydantic request/response models
-    ├── generation.py          # Image + lore generation pipeline
+    ├── generation.py          # Image + lore generation pipeline, lore validation
     ├── db.py                  # MongoDB connection + queries (PyMongo async)
-    ├── image_utils.py         # Image validation + processing
-    ├── utils.py               # DB row → response helpers
+    ├── image_utils.py         # Image validation + WebP processing
+    ├── utils.py               # DB document → API response helper
     ├── tests/                 # pytest API tests
-    ├── .env                   # API keys (never commit this)
+    ├── .env.example           # Template for .env (copy it and fill in your keys)
+    ├── .env                   # Your API keys + MongoDB URI (never commit this)
     ├── requirements.txt       # Python dependencies
+    ├── requirements-dev.txt   # + test dependencies
     └── run_backend.bat        # One-click backend startup (Windows)
 ```
 
 ## 🚀 Getting Started
 
 ### Prerequisites
-- **Node.js** v14+ — for frontend
+- **Node.js** 20.19+ or 22.12+ — for frontend (required by Vite 8)
 - **Python** 3.9+ — for backend
 - **MongoDB** — a free [MongoDB Atlas](https://www.mongodb.com/cloud/atlas/register) M0 cluster (or a local MongoDB)
 - **HuggingFace API Key** — free at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens)
@@ -82,13 +92,14 @@ creature-generator/
 ### Installation
 
 #### Backend Setup
+Create the virtual environment in the project root (`run_backend.bat` expects it at `.venv`):
 ```bash
-cd backend
-python -m venv python_env
-source python_env/Scripts/activate   # Windows
+python -m venv .venv
+.venv\Scripts\activate          # Windows
 # or
-source python_env/bin/activate       # Mac/Linux
+source .venv/bin/activate        # Mac/Linux
 
+cd backend
 pip install -r requirements.txt
 ```
 
@@ -100,7 +111,7 @@ npm install
 
 ### Configuration
 
-Create a `.env` file inside the `backend/` folder:
+Copy `backend/.env.example` to `backend/.env` and fill in your values:
 ```env
 HF_API_KEY=hf_xxxxxxxxxxxxxxxxxxxxxxxx
 OPENROUTER_API_KEY=sk-or-xxxxxxxxxxxxxxxxxxxxxxxx
@@ -134,7 +145,9 @@ docker run -d --name void-forge-mongo -p 27017:27017 mongo:8
 cd backend
 uvicorn main:app --reload
 ```
-Backend runs on `http://localhost:8000`
+Backend runs on `http://localhost:8000`. On Windows you can also double-click `backend/run_backend.bat`.
+
+The backend checks the MongoDB connection at startup and exits with an error if it can't reach the database, so check `MONGODB_URI` and Atlas **Network Access** if it won't start.
 
 #### Start Frontend
 ```bash
@@ -158,7 +171,7 @@ Tests use the `void_forge_test` database and wipe it before every test, so never
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `POST` | `/generate` | Generate a new creature from a prompt |
+| `POST` | `/generate` | Generate a new creature from a prompt (5–200 characters) |
 | `GET` | `/creatures` | List creatures, newest first (`limit`, `skip`) |
 | `GET` | `/creatures/{id}` | Get a single creature by ID |
 | `DELETE` | `/creatures/{id}` | Delete a creature (requires `X-Admin-Key` header matching `ADMIN_API_KEY`) |
@@ -171,17 +184,19 @@ Tests use the `void_forge_test` database and wipe it before every test, so never
 
 | Task | Provider | Model |
 |------|----------|-------|
-| Lore generation | OpenRouter | `openrouter/free` → auto-selects fastest available free model |
+| Lore generation | OpenRouter | `meta-llama/llama-3.3-70b-instruct:nitro`, with free fallbacks |
 | Image generation | Hugging Face | `black-forest-labs/FLUX.1-schnell` |
 
 ### OpenRouter Fallback Chain
-If the primary model is rate-limited or unavailable, the backend automatically tries:
-1. `openrouter/free` — auto-selects any working free model
+Each model gets 10 seconds. If one is slow, rate-limited or unavailable, the backend tries the next:
+1. `meta-llama/llama-3.3-70b-instruct:nitro` — fastest provider routing (paid, very cheap)
 2. `meta-llama/llama-3.3-70b-instruct:free`
-3. `nvidia/llama-3.1-nemotron-nano-8b-instruct:free`
+3. `openrouter/free` — auto-selects any working free model
 4. `stepfun-ai/step-3-5-flash:free`
-5. `arcee-ai/arcee-blitz:free`
+5. `nvidia/llama-3.1-nemotron-nano-8b-instruct:free`
 6. Prompt-aware local fallback (no API needed)
+
+The models are listed in `OPENROUTER_MODELS` in `backend/generation.py`.
 
 ## ☁️ Deployment
 
@@ -189,6 +204,7 @@ If the primary model is rate-limited or unavailable, the backend automatically t
 |---------|----------|------|
 | Frontend | Vercel | ✅ |
 | Backend | Render | ✅ |
+| Database | MongoDB Atlas (M0) | ✅ |
 
 ### Environment Variables
 
@@ -198,6 +214,7 @@ HF_API_KEY         = hf_xxxxxxxxxxxxxxxx
 OPENROUTER_API_KEY = sk-or-xxxxxxxxxxxxxxxx
 MONGODB_URI        = mongodb+srv://USER:PASSWORD@cluster0.xxxxx.mongodb.net/
 MONGODB_DB         = void_forge
+CORS_ORIGINS       = https://void-forge-zeta.vercel.app
 ADMIN_API_KEY      = (optional, enables DELETE)
 ```
 
@@ -213,17 +230,29 @@ VITE_API_URL = https://void-forge.onrender.com
 ## 🎮 Usage
 
 1. Open [void-forge-zeta.vercel.app](https://void-forge-zeta.vercel.app) in your browser
-2. Enter a creature description (e.g. *"shadow demon with glowing red eyes and wings"*)
-3. Click **Generate** — image and lore are created in parallel
+2. Enter a creature description of 5–200 characters (e.g. *"shadow demon with glowing red eyes and wings"*), or click **Randomize** for one
+3. Click **Forge Creature**. The image and lore are created in parallel
 4. View the creature's stats, backstory, ability, and weakness
-5. Browse your gallery to see all created creatures
+5. Click **Download Full Card** to save it as a shareable PNG card
+6. Open the **Gallery** to browse every creature, newest first
 
 ## 📱 Responsive Design
 
 - **Desktop** — Full interface with side panels and detailed creature views
 - **Mobile** — Optimized carousel for easy browsing
 
-## 📝 License
+## 📝 Recent Changes
+
+- **MongoDB Atlas storage.** Creatures used to live in server memory and were lost on every restart; they are now stored in MongoDB (free M0 tier works). Configure with `MONGODB_URI` and `MONGODB_DB`.
+- **Smaller images.** Images are stored as WebP instead of PNG, about 5× smaller, so the 512 MB free tier lasts much longer. Image responses are cached by browsers.
+- **Gallery fixes.** Creatures are listed newest first (Recent Summons previously showed the oldest), and malformed AI lore is cleaned up before saving instead of breaking the creature list.
+- **Prompt limit.** The form now allows 200 characters to match the backend (it allowed 500, and anything over 200 failed).
+- **Notifications.** The loading message no longer gets stuck on errors, and the artificial 1.5 s delay before each request is gone.
+- **Security.** Deleting a creature requires the `X-Admin-Key` header matching `ADMIN_API_KEY`, and deleting is disabled when it isn't set. Allowed CORS origins come from `CORS_ORIGINS`.
+- **API.** `thumb_url` and `full_url` are now filled in.
+- **Tooling.** Added pytest API tests and fixed `run_backend.bat`, which didn't start the server. The keep-alive ping now runs only on Render.
+
+## 📄 License
 
 This project is provided as-is for educational and entertainment purposes.
 
