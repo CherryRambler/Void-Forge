@@ -8,3 +8,4 @@ pillow>=10.0.0
 pydantic>=2.0.0
 pymongo>=4.13          # includes the native async client and dnspython for mongodb+srv:// URIs
 certifi>=2024.2.2      # CA bundle for TLS connections to MongoDB Atlas
+mongomock>=4.1         # temporary in-memory storage when MongoDB isn't configured

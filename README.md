@@ -147,7 +147,13 @@ uvicorn main:app --reload
 ```
 Backend runs on `http://localhost:8000`. On Windows you can also double-click `backend/run_backend.bat`.
 
-The backend checks the MongoDB connection at startup and exits with an error if it can't reach the database, so check `MONGODB_URI` and Atlas **Network Access** if it won't start.
+If `MONGODB_URI` is missing or MongoDB can't be reached at startup, the backend still starts but uses **temporary in-memory storage** (creatures are lost on restart) and prints a warning in the logs. Check which one is in use at `/health`:
+
+```json
+{"status": "ok", "database": {"backend": "mongodb", "error": null}, "commit": "12e219d"}
+```
+
+`backend` is `"memory"` when MongoDB isn't connected, and `error` says why. On Render, `commit` shows which git commit is live.
 
 #### Start Frontend
 ```bash
@@ -266,6 +272,7 @@ VITE_API_URL = https://void-forge.onrender.com
 - **Security.** Deleting a creature requires the `X-Admin-Key` header matching `ADMIN_API_KEY`, and deleting is disabled when it isn't set. Allowed CORS origins come from `CORS_ORIGINS`.
 - **API.** `thumb_url` and `full_url` are now filled in.
 - **Image generation fix.** Images now go through Hugging Face Inference Providers with automatic provider routing, instead of a fixed endpoint that stopped serving the model. When generation fails, a valid placeholder is shown (the old fallback was a corrupt PNG that showed as a broken image), and the reason appears as a warning in the app.
+- **Deploy safety.** A missing or unreachable database no longer stops the backend from starting (which made Render silently keep the previous version). It falls back to in-memory storage, and `/health` shows the database status and live commit.
 - **Tooling.** Added pytest API tests and fixed `run_backend.bat`, which didn't start the server. The keep-alive ping now runs only on Render.
 
 ## 📄 License

@@ -228,4 +228,10 @@ async def delete_creature(creature_id: str, x_admin_key: Optional[str] = Header(
 # ---------------------------------------------------------------------------
 @app.get("/health")
 async def health():
-    return {"status": "ok", "timestamp": datetime.now(timezone.utc).isoformat()}
+    return {
+        "status": "ok",
+        "database": db.status(),
+        # Render sets RENDER_GIT_COMMIT: shows which commit is actually live.
+        "commit": (os.getenv("RENDER_GIT_COMMIT") or "")[:7] or None,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
