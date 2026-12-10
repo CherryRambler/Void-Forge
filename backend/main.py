@@ -101,30 +101,28 @@ async def generate(request: GenerateRequest):
     if not images.get("full") or not images.get("thumb"):
         raise HTTPException(status_code=500, detail="Image generation produced no output.")
 
-    creature = db.Creature(
-        creature_id=str(uuid.uuid4()),
-        title=lore["title"],
-        subtitle=lore["subtitle"],
-        backstory=lore["backstory"],
-        weakness=lore["weakness"],
-        ability=lore["ability"],
-        rarity=lore["rarity"],
-        intensity=lore["stats"]["intensity"],
-        stealth=lore["stats"]["stealth"],
-        rift_affinity=lore["stats"]["rift_affinity"],
-        prompt=prompt,
-        created_at=datetime.now(timezone.utc).replace(tzinfo=None),  # naive UTC
-        full_image=images["full"],
-        thumb_image=images["thumb"],
-    )
+    doc = {
+        "_id":        str(uuid.uuid4()),
+        "title":      lore["title"],
+        "subtitle":   lore["subtitle"],
+        "backstory":  lore["backstory"],
+        "weakness":   lore["weakness"],
+        "ability":    lore["ability"],
+        "rarity":     lore["rarity"],
+        "stats":      lore["stats"],
+        "prompt":     prompt,
+        "created_at": datetime.now(timezone.utc),
+        "full_image":  images["full"],
+        "thumb_image": images["thumb"],
+    }
 
     try:
-        await db.insert_creature(creature)
+        await db.insert_creature(doc)
     except Exception:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail="Database insert failed.")
 
-    return _creature_to_response(creature)
+    return _creature_to_response(doc)
 
 
 # ---------------------------------------------------------------------------
@@ -165,6 +163,8 @@ async def get_creature(creature_id: str):
 # SERVE IMAGES
 # ---------------------------------------------------------------------------
 def _image_media_type(data: bytes) -> str:
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
     if data[:2] == b"\xff\xd8":
         return "image/jpeg"
     return "image/png"

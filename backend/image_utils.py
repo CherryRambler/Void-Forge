@@ -46,9 +46,12 @@ def is_valid_image(image_bytes: bytes) -> bool:
 
 def process_creature_images(raw_image_bytes: bytes) -> dict:
     """
-    Processes raw image bytes and returns raw PNG bytes:
-      - full:  1024x1024 PNG (optimized full image)
-      - thumb: 512x512 PNG (thumbnail)
+    Processes raw image bytes and returns raw WebP bytes:
+      - full:  1024x1024 WebP (quality 90)
+      - thumb: 512x512 WebP (quality 85)
+
+    WebP is roughly 5x smaller than PNG here, which matters on the
+    512 MB MongoDB Atlas free tier where images live in the database.
 
     Uses NEAREST scaling to preserve pixel-art sharpness.
     Falls back to original image if PIL is unavailable or bytes are corrupt.
@@ -72,9 +75,9 @@ def process_creature_images(raw_image_bytes: bytes) -> dict:
         # Force-load to catch truncated/corrupt files early
         img.load()
 
-        # Ensure RGBA for consistency
-        if img.mode != "RGBA":
-            img = img.convert("RGBA")
+        # Creatures are drawn on a black background — no alpha needed
+        if img.mode != "RGB":
+            img = img.convert("RGB")
 
         # NEAREST resampling preserves pixel-art sharpness
         resample = Image.Resampling.NEAREST
@@ -85,8 +88,8 @@ def process_creature_images(raw_image_bytes: bytes) -> dict:
         buf_full  = BytesIO()
         buf_thumb = BytesIO()
 
-        full_img.save(buf_full,   format="PNG", compress_level=1)
-        thumb_img.save(buf_thumb, format="PNG", compress_level=1)
+        full_img.save(buf_full,   format="WEBP", quality=90, method=4)
+        thumb_img.save(buf_thumb, format="WEBP", quality=85, method=4)
 
         return {
             "full":  buf_full.getvalue(),

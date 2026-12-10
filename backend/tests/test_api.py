@@ -1,4 +1,3 @@
-import asyncio
 from io import BytesIO
 
 import pytest
@@ -17,7 +16,7 @@ def _png() -> bytes:
 
 
 @pytest.fixture
-def client(monkeypatch):
+def client(monkeypatch, use_test_db):
     async def fake_image(prompt):
         return _png()
 
@@ -29,12 +28,6 @@ def client(monkeypatch):
     monkeypatch.setattr(generation, "generate_image_huggingface", fake_image)
     monkeypatch.setattr(generation, "generate_lore_openrouter", fake_lore)
 
-    async def reset():
-        async with db.engine.begin() as conn:
-            await conn.run_sync(db.Base.metadata.drop_all)
-        await db.engine.dispose()
-
-    asyncio.run(reset())
     with TestClient(main.app) as c:
         yield c
 
@@ -54,7 +47,7 @@ def test_generate_persists_and_serves_images(client):
     for kind, size in (("full", 1024), ("thumb", 512)):
         img = client.get(f"/images/{body['creature_id']}/{kind}")
         assert img.status_code == 200
-        assert img.headers["content-type"] == "image/png"
+        assert img.headers["content-type"] == "image/webp"
         assert "immutable" in img.headers["cache-control"]
         assert Image.open(BytesIO(img.content)).size == (size, size)
 

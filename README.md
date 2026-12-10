@@ -40,7 +40,7 @@ A full-stack web application that generates fantastical creatures using AI. Crea
 - **Hugging Face Inference API** — Image generation via FLUX.1-schnell (free)
 - **Pillow** — Image processing and resizing
 - **Pydantic v2** — Data validation and models
-- **MySQL** + **SQLAlchemy 2.0 (async)** + **asyncmy** — Persistent storage for creatures and their images
+- **MongoDB Atlas** (free M0 tier) + **PyMongo async** — Persistent storage for creatures and their images
 - **Uvicorn** — ASGI server
 - **httpx** — Async HTTP client for API calls and keep-alive pings
 
@@ -61,7 +61,7 @@ creature-generator/
     ├── main.py                # FastAPI app + all endpoints + keep-alive
     ├── models.py              # Pydantic request/response models
     ├── generation.py          # Image + lore generation pipeline
-    ├── db.py                  # MySQL schema + queries (SQLAlchemy async)
+    ├── db.py                  # MongoDB connection + queries (PyMongo async)
     ├── image_utils.py         # Image validation + processing
     ├── utils.py               # DB row → response helpers
     ├── tests/                 # pytest API tests
@@ -75,7 +75,7 @@ creature-generator/
 ### Prerequisites
 - **Node.js** v14+ — for frontend
 - **Python** 3.9+ — for backend
-- **MySQL** 8+ (or MariaDB 10.5+) — local install, Docker, or a hosted provider
+- **MongoDB** — a free [MongoDB Atlas](https://www.mongodb.com/cloud/atlas/register) M0 cluster (or a local MongoDB)
 - **HuggingFace API Key** — free at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens)
 - **OpenRouter API Key** — free at [openrouter.ai/keys](https://openrouter.ai/keys)
 
@@ -104,30 +104,28 @@ Create a `.env` file inside the `backend/` folder:
 ```env
 HF_API_KEY=hf_xxxxxxxxxxxxxxxxxxxxxxxx
 OPENROUTER_API_KEY=sk-or-xxxxxxxxxxxxxxxxxxxxxxxx
-DATABASE_URL=mysql+asyncmy://void_forge:password@localhost:3306/void_forge
+MONGODB_URI=mongodb+srv://USER:PASSWORD@cluster0.xxxxx.mongodb.net/?retryWrites=true&w=majority
+MONGODB_DB=void_forge
 ```
 
-See `backend/.env.example` for every option (TLS for hosted MySQL, CORS origins, admin key).
+See `backend/.env.example` for every option (CORS origins, admin key).
 
-### Database
+### Database: MongoDB Atlas free tier
 
-Create the database and a user once; the `creatures` table is created automatically when the backend starts.
+1. Sign up at [mongodb.com/cloud/atlas](https://www.mongodb.com/cloud/atlas/register) and create a **free M0** cluster (512 MB storage).
+2. **Database Access** → add a database user with a password (role: *Read and write to any database*).
+3. **Network Access** → add your IP for local development. For Render, add `0.0.0.0/0`, because Render's free tier has no fixed outgoing IP.
+4. **Connect** → *Drivers* → copy the `mongodb+srv://...` string into `MONGODB_URI`, replacing `<db_password>`. URL-encode special characters in the password (e.g. `@` → `%40`).
 
-```sql
-CREATE DATABASE void_forge CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-CREATE USER 'void_forge'@'%' IDENTIFIED BY 'password';
-GRANT ALL ON void_forge.* TO 'void_forge'@'%';
-```
+The `void_forge` database, the `creatures` collection and its index are created automatically when the backend starts.
 
-Or run MySQL in Docker:
+Each creature is one document. Its images are stored inside it as compressed WebP (roughly 5× smaller than PNG, to make the 512 MB free tier last) and are only loaded by the `/images/...` endpoints.
+
+For local development without Atlas, run MongoDB in Docker and use `MONGODB_URI=mongodb://localhost:27017`:
 
 ```bash
-docker run -d --name void-forge-mysql -p 3306:3306 -e MYSQL_ROOT_PASSWORD=root -e MYSQL_DATABASE=void_forge -e MYSQL_USER=void_forge -e MYSQL_PASSWORD=password mysql:8
+docker run -d --name void-forge-mongo -p 27017:27017 mongo:8
 ```
-
-If `DATABASE_URL` is not set, the backend falls back to a local SQLite file (`void_forge.db`), which is handy for quick experiments.
-
-Images are stored as `MEDIUMBLOB`s in the same table and are only loaded by the `/images/...` endpoints.
 
 ### Running the Application
 
@@ -149,12 +147,12 @@ Frontend runs on `http://localhost:5173`
 
 ```bash
 cd backend
-pip install pytest
-pytest                                   # uses a throwaway SQLite file
-TEST_DATABASE_URL=mysql+asyncmy://void_forge:password@localhost:3306/void_forge_test pytest   # against MySQL
+pip install -r requirements-dev.txt
+pytest                                                  # in-memory MongoDB (mongomock)
+TEST_MONGODB_URI=mongodb://localhost:27017 pytest       # against a real MongoDB
 ```
 
-The test database's tables are dropped and recreated, so never point `TEST_DATABASE_URL` at your real database.
+Tests use the `void_forge_test` database and wipe it before every test, so never point `TEST_MONGODB_URI` at a cluster whose `void_forge_test` database you care about.
 
 ## 🔄 API Endpoints
 
@@ -164,8 +162,8 @@ The test database's tables are dropped and recreated, so never point `TEST_DATAB
 | `GET` | `/creatures` | List creatures, newest first (`limit`, `skip`) |
 | `GET` | `/creatures/{id}` | Get a single creature by ID |
 | `DELETE` | `/creatures/{id}` | Delete a creature (requires `X-Admin-Key` header matching `ADMIN_API_KEY`) |
-| `GET` | `/images/{id}/full` | Serve full 1024×1024 creature image |
-| `GET` | `/images/{id}/thumb` | Serve 512×512 thumbnail |
+| `GET` | `/images/{id}/full` | Serve full 1024×1024 creature image (WebP) |
+| `GET` | `/images/{id}/thumb` | Serve 512×512 thumbnail (WebP) |
 | `GET` | `/health` | Health check |
 | `GET` | `/docs` | Interactive Swagger UI |
 
@@ -198,12 +196,12 @@ If the primary model is rate-limited or unavailable, the backend automatically t
 ```
 HF_API_KEY         = hf_xxxxxxxxxxxxxxxx
 OPENROUTER_API_KEY = sk-or-xxxxxxxxxxxxxxxx
-DATABASE_URL       = mysql+asyncmy://USER:PASSWORD@HOST:PORT/DATABASE
-DB_SSL             = true
+MONGODB_URI        = mongodb+srv://USER:PASSWORD@cluster0.xxxxx.mongodb.net/
+MONGODB_DB         = void_forge
 ADMIN_API_KEY      = (optional, enables DELETE)
 ```
 
-Render has no managed MySQL, so use a hosted one, for example Aiven for MySQL or TiDB Cloud (MySQL-compatible), both of which have free tiers. Most hosted providers require TLS, which `DB_SSL=true` turns on; set `DB_SSL_CA` if your provider gives you a CA certificate file.
+Remember to allow `0.0.0.0/0` under **Network Access** in Atlas, or Render can't connect.
 
 The keep-alive ping runs only on Render (it uses Render's `RENDER_EXTERNAL_URL`).
 

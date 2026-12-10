@@ -1,131 +1,104 @@
 """
-MySQL storage (SQLAlchemy 2.0 async + asyncmy).
+MongoDB storage (PyMongo's native async API).
 
-Connection is configured with DATABASE_URL, e.g.
-    mysql+asyncmy://user:password@host:3306/void_forge
+Configure with:
+    MONGODB_URI=mongodb+srv://USER:PASSWORD@cluster0.xxxxx.mongodb.net/
+    MONGODB_DB=void_forge
 
-If DATABASE_URL is not set, a local SQLite file is used so the backend
-still runs for quick local development.
+Each creature is one document whose _id is the creature_id. Image bytes are
+stored in the same document (BSON binary) and are only loaded by the
+image endpoints; list/detail queries exclude them with a projection.
 """
 import os
-import ssl
-from datetime import datetime, timezone
 from typing import Optional
 
+import certifi
 from dotenv import load_dotenv
-from sqlalchemy import DateTime, Integer, LargeBinary, String, Text, delete, func, select
-from sqlalchemy.dialects import mysql
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, deferred, mapped_column
+from pymongo import AsyncMongoClient, DESCENDING
 
 load_dotenv()
 
-DATABASE_URL = os.getenv("DATABASE_URL") or "sqlite+aiosqlite:///./void_forge.db"
-IS_MYSQL = DATABASE_URL.startswith("mysql")
+MONGODB_URI = os.getenv("MONGODB_URI", "mongodb://localhost:27017")
+MONGODB_DB  = os.getenv("MONGODB_DB", "void_forge")
 
-# MEDIUMBLOB holds up to 16 MB — plenty for a 1024x1024 PNG.
-ImageBlob = LargeBinary().with_variant(mysql.MEDIUMBLOB(), "mysql", "mariadb")
-# Microsecond precision so "newest first" is stable for creatures made in the same second.
-Timestamp = DateTime().with_variant(mysql.DATETIME(fsp=6), "mysql", "mariadb")
+IMAGE_FIELDS = ("full_image", "thumb_image")
+_NO_IMAGES   = {field: 0 for field in IMAGE_FIELDS}
 
-
-def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+_client: Optional[AsyncMongoClient] = None
+_collection = None
 
 
-class Base(DeclarativeBase):
-    pass
+def get_collection():
+    if _collection is None:
+        raise RuntimeError("Database not initialised — call init_db() first.")
+    return _collection
 
 
-class Creature(Base):
-    __tablename__ = "creatures"
-
-    creature_id:   Mapped[str]      = mapped_column(String(36), primary_key=True)
-    title:         Mapped[str]      = mapped_column(String(255), nullable=False)
-    subtitle:      Mapped[str]      = mapped_column(String(255), default="")
-    backstory:     Mapped[str]      = mapped_column(Text, default="")
-    weakness:      Mapped[str]      = mapped_column(Text, default="")
-    ability:       Mapped[str]      = mapped_column(Text, default="")
-    rarity:        Mapped[str]      = mapped_column(String(16), default="Common", index=True)
-    intensity:     Mapped[int]      = mapped_column(Integer, default=50)
-    stealth:       Mapped[int]      = mapped_column(Integer, default=50)
-    rift_affinity: Mapped[int]      = mapped_column(Integer, default=50)
-    prompt:        Mapped[str]      = mapped_column(String(500), default="")
-    created_at:    Mapped[datetime] = mapped_column(Timestamp, default=_utcnow, index=True)
-
-    # Image bytes are deferred: list/detail queries never load them,
-    # only the image endpoints do.
-    full_image:  Mapped[bytes] = deferred(mapped_column(ImageBlob, nullable=False))
-    thumb_image: Mapped[bytes] = deferred(mapped_column(ImageBlob, nullable=False))
-
-
-def _connect_args() -> dict:
-    # Hosted MySQL (Aiven, TiDB Cloud, Azure, ...) usually requires TLS.
-    if IS_MYSQL and os.getenv("DB_SSL", "").lower() in ("1", "true", "yes"):
-        ctx = ssl.create_default_context()
-        ca = os.getenv("DB_SSL_CA")
-        if ca:
-            ctx.load_verify_locations(ca)
-        return {"ssl": ctx}
-    return {}
-
-
-engine = create_async_engine(
-    DATABASE_URL,
-    pool_pre_ping=True,   # drop connections the server closed while idle
-    pool_recycle=280,     # stay under typical hosted wait_timeout values
-    connect_args=_connect_args(),
-)
-SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
+def set_collection(collection) -> None:
+    """Swap in another collection (used by the tests)."""
+    global _collection
+    _collection = collection
 
 
 async def init_db() -> None:
-    """Create tables if they don't exist yet."""
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    """Connect, verify the connection, and make sure indexes exist."""
+    global _client
+
+    if _collection is None:
+        options = {
+            "tz_aware": True,                    # datetimes come back as UTC-aware
+            "serverSelectionTimeoutMS": 10_000,  # fail fast if Atlas is unreachable
+        }
+        if MONGODB_URI.startswith("mongodb+srv://"):
+            options["tlsCAFile"] = certifi.where()  # avoids missing-CA errors on some hosts
+
+        _client = AsyncMongoClient(MONGODB_URI, **options)
+        await _client.admin.command("ping")
+        set_collection(_client[MONGODB_DB]["creatures"])
+
+    await get_collection().create_index([("created_at", DESCENDING)])
 
 
 async def close_db() -> None:
-    await engine.dispose()
+    global _client
+    if _client is not None:
+        await _client.close()
+        _client = None
+    set_collection(None)
 
 
 # ---------------------------------------------------------------------------
 # Queries
 # ---------------------------------------------------------------------------
 
-async def insert_creature(creature: Creature) -> Creature:
-    async with SessionLocal() as session:
-        session.add(creature)
-        await session.commit()
-    return creature
+async def insert_creature(doc: dict) -> None:
+    await get_collection().insert_one(doc)
 
 
-async def list_creatures(limit: int, skip: int) -> tuple[list[Creature], int]:
-    """Newest first."""
-    async with SessionLocal() as session:
-        rows = await session.scalars(
-            select(Creature)
-            .order_by(Creature.created_at.desc(), Creature.creature_id)
-            .offset(skip)
-            .limit(limit)
-        )
-        total = await session.scalar(select(func.count()).select_from(Creature))
-        return list(rows), total or 0
+async def list_creatures(limit: int, skip: int) -> tuple[list[dict], int]:
+    """Newest first, without image bytes."""
+    coll = get_collection()
+    cursor = (
+        coll.find({}, _NO_IMAGES)
+        .sort([("created_at", DESCENDING), ("_id", DESCENDING)])
+        .skip(skip)
+        .limit(limit)
+    )
+    docs  = [doc async for doc in cursor]
+    total = await coll.count_documents({})
+    return docs, total
 
 
-async def get_creature(creature_id: str) -> Optional[Creature]:
-    async with SessionLocal() as session:
-        return await session.get(Creature, creature_id)
+async def get_creature(creature_id: str) -> Optional[dict]:
+    return await get_collection().find_one({"_id": creature_id}, _NO_IMAGES)
 
 
 async def get_image(creature_id: str, kind: str) -> Optional[bytes]:
-    column = Creature.full_image if kind == "full" else Creature.thumb_image
-    async with SessionLocal() as session:
-        return await session.scalar(select(column).where(Creature.creature_id == creature_id))
+    field = "full_image" if kind == "full" else "thumb_image"
+    doc = await get_collection().find_one({"_id": creature_id}, {field: 1})
+    return bytes(doc[field]) if doc and doc.get(field) else None
 
 
 async def delete_creature(creature_id: str) -> bool:
-    async with SessionLocal() as session:
-        result = await session.execute(delete(Creature).where(Creature.creature_id == creature_id))
-        await session.commit()
-        return result.rowcount > 0
+    result = await get_collection().delete_one({"_id": creature_id})
+    return result.deleted_count > 0
