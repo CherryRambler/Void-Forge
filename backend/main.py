@@ -1,32 +1,41 @@
 import asyncio
-import base64
+import os
+import secrets
 import traceback
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from typing import Optional
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 
-from models import GenerateRequest, CreatureResponse, CreatureListResponse
+import db
 from generation import generate_creature
-from db import creatures_collection
-from utils import _doc_to_response
+from models import CreatureListResponse, CreatureResponse, GenerateRequest
+from utils import _creature_to_response
+
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "")
+
+DEFAULT_ORIGINS = "http://localhost:5173,https://void-forge-zeta.vercel.app"
+CORS_ORIGINS = [
+    o.strip() for o in os.getenv("CORS_ORIGINS", DEFAULT_ORIGINS).split(",") if o.strip()
+]
 
 
 # ---------------------------------------------------------------------------
 # KEEP-ALIVE — prevents Render free tier from sleeping
 # ---------------------------------------------------------------------------
 
-async def keep_alive():
+async def keep_alive(base_url: str):
     """Pings /health every 14 minutes so Render never spins down."""
     await asyncio.sleep(60)  # wait 1 min after startup before first ping
     while True:
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
-                await client.get("https://void-forge.onrender.com/health")
+                await client.get(f"{base_url}/health")
                 print("Keep-alive ping sent.")
         except Exception as e:
             print(f"Keep-alive ping failed: {e}")
@@ -39,10 +48,19 @@ async def keep_alive():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Start keep-alive task on startup
-    asyncio.create_task(keep_alive())
+    await db.init_db()
+
+    # Render sets RENDER_EXTERNAL_URL; locally there is nothing to keep awake.
+    ping_task = None
+    render_url = os.getenv("RENDER_EXTERNAL_URL")
+    if render_url:
+        ping_task = asyncio.create_task(keep_alive(render_url.rstrip("/")))
+
     yield
-    # Shutdown — nothing to clean up for mock DB
+
+    if ping_task:
+        ping_task.cancel()
+    await db.close_db()
 
 
 # ---------------------------------------------------------------------------
@@ -51,17 +69,10 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
-# ---------------------------------------------------------------------------
-# CORS
-# ---------------------------------------------------------------------------
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "https://void-forge-zeta.vercel.app"
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=CORS_ORIGINS,
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"],
 )
 
@@ -71,69 +82,53 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 @app.post("/generate", response_model=CreatureResponse)
 async def generate(request: GenerateRequest):
-
-    prompt = (request.prompt or "").strip()
-
-    if not prompt:
-        raise HTTPException(status_code=422, detail="Prompt must not be empty.")
-
-    if len(prompt) > 200:
-        raise HTTPException(status_code=422, detail="Prompt too long (max 200 chars).")
+    # GenerateRequest already strips and enforces 5-200 characters.
+    prompt = request.prompt
 
     try:
         result = await asyncio.wait_for(generate_creature(prompt), timeout=60)
-
     except asyncio.TimeoutError:
         raise HTTPException(status_code=504, detail="Generation timed out.")
-
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
-
     except Exception as e:
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"Generation failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Generation failed: {e}")
 
-    lore   = result.get("lore", {})
-    images = result.get("images", {})
+    lore   = result["lore"]  # already normalized by generation.normalize_lore
+    images = result["images"]
 
-    # Reject if both images are empty
-    if not images.get("full_b64") and not images.get("thumb_b64"):
+    if not images.get("full") or not images.get("thumb"):
         raise HTTPException(status_code=500, detail="Image generation produced no output.")
 
-    creature_id = str(uuid.uuid4())
-    now         = datetime.now(timezone.utc)
-    stats       = lore.get("stats", {})
-
-    doc = {
-        "creature_id":  creature_id,
-        "title":        lore.get("title", "Unknown Entity"),
-        "subtitle":     lore.get("subtitle", ""),
-        "backstory":    lore.get("backstory", ""),
-        "weakness":     lore.get("weakness", ""),
-        "ability":      lore.get("ability", ""),
-        "rarity":       lore.get("rarity", "Common"),
-        "stats": {
-            "intensity":     int(stats.get("intensity",    50)),
-            "stealth":       int(stats.get("stealth",      50)),
-            "rift_affinity": int(stats.get("rift_affinity", 50)),
-        },
-        "full_b64":  images.get("full_b64",  ""),
-        "thumb_b64": images.get("thumb_b64", ""),
-        "prompt":    prompt,
-        "created_at": now,
-    }
+    creature = db.Creature(
+        creature_id=str(uuid.uuid4()),
+        title=lore["title"],
+        subtitle=lore["subtitle"],
+        backstory=lore["backstory"],
+        weakness=lore["weakness"],
+        ability=lore["ability"],
+        rarity=lore["rarity"],
+        intensity=lore["stats"]["intensity"],
+        stealth=lore["stats"]["stealth"],
+        rift_affinity=lore["stats"]["rift_affinity"],
+        prompt=prompt,
+        created_at=datetime.now(timezone.utc).replace(tzinfo=None),  # naive UTC
+        full_image=images["full"],
+        thumb_image=images["thumb"],
+    )
 
     try:
-        await creatures_collection.insert_one(doc)
+        await db.insert_creature(creature)
     except Exception:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail="Database insert failed.")
 
-    return _doc_to_response(doc)
+    return _creature_to_response(creature)
 
 
 # ---------------------------------------------------------------------------
-# GET ALL CREATURES
+# GET ALL CREATURES (newest first)
 # ---------------------------------------------------------------------------
 @app.get("/creatures", response_model=CreatureListResponse)
 async def get_creatures(
@@ -141,19 +136,12 @@ async def get_creatures(
     skip:  int = Query(default=0,  ge=0),
 ):
     try:
-        cursor = creatures_collection.find().skip(skip).limit(limit)
-
-        creatures = []
-        async for doc in cursor:
-            creatures.append(_doc_to_response(doc))
-
-        total = await creatures_collection.count_documents({})
-
+        rows, total = await db.list_creatures(limit=limit, skip=skip)
     except Exception:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail="Failed to fetch creatures.")
 
-    return {"total": total, "creatures": creatures}
+    return {"total": total, "creatures": [_creature_to_response(c) for c in rows]}
 
 
 # ---------------------------------------------------------------------------
@@ -162,71 +150,71 @@ async def get_creatures(
 @app.get("/creatures/{creature_id}", response_model=CreatureResponse)
 async def get_creature(creature_id: str):
     try:
-        doc = await creatures_collection.find_one({"creature_id": creature_id})
+        creature = await db.get_creature(creature_id)
     except Exception:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail="Database query failed.")
 
-    if not doc:
+    if not creature:
         raise HTTPException(status_code=404, detail=f"Creature '{creature_id}' not found.")
 
-    return _doc_to_response(doc)
+    return _creature_to_response(creature)
 
 
 # ---------------------------------------------------------------------------
-# SERVE FULL IMAGE
+# SERVE IMAGES
 # ---------------------------------------------------------------------------
+def _image_media_type(data: bytes) -> str:
+    if data[:2] == b"\xff\xd8":
+        return "image/jpeg"
+    return "image/png"
+
+
+async def _serve_image(creature_id: str, kind: str) -> Response:
+    try:
+        data = await db.get_image(creature_id, kind)
+    except Exception:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail="Database query failed.")
+
+    if not data:
+        raise HTTPException(status_code=404, detail="Image not found.")
+
+    return Response(
+        content=data,
+        media_type=_image_media_type(data),
+        # A creature's image never changes, so browsers/CDNs can keep it forever.
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
 @app.get("/images/{creature_id}/full")
 async def get_image_full(creature_id: str):
-    doc = await creatures_collection.find_one(
-        {"creature_id": creature_id},
-        {"full_b64": 1}
-    )
-
-    if not doc or not doc.get("full_b64"):
-        raise HTTPException(status_code=404, detail="Full image not found.")
-
-    try:
-        image_bytes = base64.b64decode(doc["full_b64"])
-    except Exception:
-        raise HTTPException(status_code=500, detail="Failed to decode image.")
-
-    return Response(content=image_bytes, media_type="image/png")
+    return await _serve_image(creature_id, "full")
 
 
-# ---------------------------------------------------------------------------
-# SERVE THUMBNAIL
-# ---------------------------------------------------------------------------
 @app.get("/images/{creature_id}/thumb")
 async def get_image_thumb(creature_id: str):
-    doc = await creatures_collection.find_one(
-        {"creature_id": creature_id},
-        {"thumb_b64": 1}
-    )
-
-    if not doc or not doc.get("thumb_b64"):
-        raise HTTPException(status_code=404, detail="Thumbnail not found.")
-
-    try:
-        image_bytes = base64.b64decode(doc["thumb_b64"])
-    except Exception:
-        raise HTTPException(status_code=500, detail="Failed to decode image.")
-
-    return Response(content=image_bytes, media_type="image/png")
+    return await _serve_image(creature_id, "thumb")
 
 
 # ---------------------------------------------------------------------------
-# DELETE CREATURE
+# DELETE CREATURE (admin only)
 # ---------------------------------------------------------------------------
 @app.delete("/creatures/{creature_id}")
-async def delete_creature(creature_id: str):
+async def delete_creature(creature_id: str, x_admin_key: Optional[str] = Header(default=None)):
+    if not ADMIN_API_KEY:
+        raise HTTPException(status_code=403, detail="Deleting creatures is disabled.")
+    if not x_admin_key or not secrets.compare_digest(x_admin_key, ADMIN_API_KEY):
+        raise HTTPException(status_code=401, detail="Invalid admin key.")
+
     try:
-        result = await creatures_collection.delete_one({"creature_id": creature_id})
+        deleted = await db.delete_creature(creature_id)
     except Exception:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail="Database delete failed.")
 
-    if result.deleted_count == 0:
+    if not deleted:
         raise HTTPException(status_code=404, detail=f"Creature '{creature_id}' not found.")
 
     return {"message": f"Creature '{creature_id}' deleted successfully."}

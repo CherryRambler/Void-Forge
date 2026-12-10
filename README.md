@@ -27,7 +27,7 @@ A full-stack web application that generates fantastical creatures using AI. Crea
 ## 🛠️ Tech Stack
 
 ### Frontend
-- **React 18** — UI framework
+- **React 19** — UI framework
 - **Vite** — Lightning-fast build tool and dev server
 - **Tailwind CSS** — Utility-first CSS framework
 - **PostCSS** — CSS processing
@@ -40,6 +40,7 @@ A full-stack web application that generates fantastical creatures using AI. Crea
 - **Hugging Face Inference API** — Image generation via FLUX.1-schnell (free)
 - **Pillow** — Image processing and resizing
 - **Pydantic v2** — Data validation and models
+- **MySQL** + **SQLAlchemy 2.0 (async)** + **asyncmy** — Persistent storage for creatures and their images
 - **Uvicorn** — ASGI server
 - **httpx** — Async HTTP client for API calls and keep-alive pings
 
@@ -60,9 +61,10 @@ creature-generator/
     ├── main.py                # FastAPI app + all endpoints + keep-alive
     ├── models.py              # Pydantic request/response models
     ├── generation.py          # Image + lore generation pipeline
-    ├── db.py                  # In-memory mock MongoDB collection
+    ├── db.py                  # MySQL schema + queries (SQLAlchemy async)
     ├── image_utils.py         # Image validation + processing
-    ├── utils.py               # DB doc → response helpers
+    ├── utils.py               # DB row → response helpers
+    ├── tests/                 # pytest API tests
     ├── .env                   # API keys (never commit this)
     ├── requirements.txt       # Python dependencies
     └── run_backend.bat        # One-click backend startup (Windows)
@@ -72,7 +74,8 @@ creature-generator/
 
 ### Prerequisites
 - **Node.js** v14+ — for frontend
-- **Python** 3.8+ — for backend
+- **Python** 3.9+ — for backend
+- **MySQL** 8+ (or MariaDB 10.5+) — local install, Docker, or a hosted provider
 - **HuggingFace API Key** — free at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens)
 - **OpenRouter API Key** — free at [openrouter.ai/keys](https://openrouter.ai/keys)
 
@@ -101,7 +104,30 @@ Create a `.env` file inside the `backend/` folder:
 ```env
 HF_API_KEY=hf_xxxxxxxxxxxxxxxxxxxxxxxx
 OPENROUTER_API_KEY=sk-or-xxxxxxxxxxxxxxxxxxxxxxxx
+DATABASE_URL=mysql+asyncmy://void_forge:password@localhost:3306/void_forge
 ```
+
+See `backend/.env.example` for every option (TLS for hosted MySQL, CORS origins, admin key).
+
+### Database
+
+Create the database and a user once; the `creatures` table is created automatically when the backend starts.
+
+```sql
+CREATE DATABASE void_forge CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER 'void_forge'@'%' IDENTIFIED BY 'password';
+GRANT ALL ON void_forge.* TO 'void_forge'@'%';
+```
+
+Or run MySQL in Docker:
+
+```bash
+docker run -d --name void-forge-mysql -p 3306:3306 -e MYSQL_ROOT_PASSWORD=root -e MYSQL_DATABASE=void_forge -e MYSQL_USER=void_forge -e MYSQL_PASSWORD=password mysql:8
+```
+
+If `DATABASE_URL` is not set, the backend falls back to a local SQLite file (`void_forge.db`), which is handy for quick experiments.
+
+Images are stored as `MEDIUMBLOB`s in the same table and are only loaded by the `/images/...` endpoints.
 
 ### Running the Application
 
@@ -119,31 +145,25 @@ npm run dev
 ```
 Frontend runs on `http://localhost:5173`
 
-## 📦 Python Dependencies
+### Running the Tests
 
-```
-fastapi
-uvicorn
-python-dotenv
-openai
-httpx
-pillow
-pydantic
-```
-
-Install all at once:
 ```bash
-pip install fastapi uvicorn python-dotenv openai httpx pillow
+cd backend
+pip install pytest
+pytest                                   # uses a throwaway SQLite file
+TEST_DATABASE_URL=mysql+asyncmy://void_forge:password@localhost:3306/void_forge_test pytest   # against MySQL
 ```
+
+The test database's tables are dropped and recreated, so never point `TEST_DATABASE_URL` at your real database.
 
 ## 🔄 API Endpoints
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | `POST` | `/generate` | Generate a new creature from a prompt |
-| `GET` | `/creatures` | List all creatures (paginated) |
+| `GET` | `/creatures` | List creatures, newest first (`limit`, `skip`) |
 | `GET` | `/creatures/{id}` | Get a single creature by ID |
-| `DELETE` | `/creatures/{id}` | Delete a creature |
+| `DELETE` | `/creatures/{id}` | Delete a creature (requires `X-Admin-Key` header matching `ADMIN_API_KEY`) |
 | `GET` | `/images/{id}/full` | Serve full 1024×1024 creature image |
 | `GET` | `/images/{id}/thumb` | Serve 512×512 thumbnail |
 | `GET` | `/health` | Health check |
@@ -178,7 +198,14 @@ If the primary model is rate-limited or unavailable, the backend automatically t
 ```
 HF_API_KEY         = hf_xxxxxxxxxxxxxxxx
 OPENROUTER_API_KEY = sk-or-xxxxxxxxxxxxxxxx
+DATABASE_URL       = mysql+asyncmy://USER:PASSWORD@HOST:PORT/DATABASE
+DB_SSL             = true
+ADMIN_API_KEY      = (optional, enables DELETE)
 ```
+
+Render has no managed MySQL, so use a hosted one, for example Aiven for MySQL or TiDB Cloud (MySQL-compatible), both of which have free tiers. Most hosted providers require TLS, which `DB_SSL=true` turns on; set `DB_SSL_CA` if your provider gives you a CA certificate file.
+
+The keep-alive ping runs only on Render (it uses Render's `RENDER_EXTERNAL_URL`).
 
 **Vercel (Frontend):**
 ```

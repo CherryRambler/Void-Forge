@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field, field_validator
 # ---------------------------------------------------------------------------
 
 class GenerateRequest(BaseModel):
-    # Aligned with main.py's 200-char hard limit
+    # Keep in sync with MAX_PROMPT_LENGTH in frontend/src/components/GenerationForm.jsx
     prompt: str = Field(..., min_length=5, max_length=200)
 
     @field_validator("prompt")
@@ -29,15 +29,6 @@ class CreatureStats(BaseModel):
     intensity:     int = Field(..., ge=0, le=100)
     stealth:       int = Field(..., ge=0, le=100)
     rift_affinity: int = Field(..., ge=0, le=100)
-
-
-class CreatureLore(BaseModel):
-    title:     str
-    subtitle:  Optional[str] = ""   # LLM may omit these
-    backstory: Optional[str] = ""
-    weakness:  Optional[str] = ""
-    ability:   Optional[str] = ""
-    rarity:    Literal["Common", "Rare", "Epic", "Legendary"] = "Common"
 
 
 # ---------------------------------------------------------------------------

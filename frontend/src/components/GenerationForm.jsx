@@ -21,6 +21,17 @@ const RANDOM_PROMPTS = [
   'A cosmic maw at the edge of existence, always hungry',
 ];
 
+// Keep in sync with GenerateRequest.prompt max_length in backend/models.py
+const MIN_PROMPT_LENGTH = 5;
+const MAX_PROMPT_LENGTH = 200;
+
+function errorMessage(err) {
+  const detail = err?.response?.data?.detail;
+  // FastAPI validation errors arrive as a list of { msg, ... } objects
+  if (Array.isArray(detail)) return detail.map((d) => d.msg).join('; ');
+  return detail || err?.message || 'The void rejected your offering';
+}
+
 export default function GenerationForm({ onCreatureGenerated }) {
   const [prompt, setPrompt] = useState('');
   const [loading, setLoading] = useState(false);
@@ -31,30 +42,30 @@ export default function GenerationForm({ onCreatureGenerated }) {
   };
 
   const handleGenerate = async () => {
-    if (prompt.trim().length < 5) {
+    if (prompt.trim().length < MIN_PROMPT_LENGTH) {
       toast.error('Prompt too short — feed the void more!', { icon: '❌' });
       return;
     }
 
     setLoading(true);
 
-    // Step 1 toast
-    const t1 = toast.loading('🌀 Channeling creature from the void...', {
+    const toastId = toast.loading('🌀 Channeling creature from the void...', {
       style: { background: '#120018', color: '#ff4444', border: '1px solid #660000', fontFamily: 'VT323, monospace', fontSize: '16px' },
     });
 
-    try {
-      // Brief delay then swap to step 2
-      await new Promise((r) => setTimeout(r, 1500));
-      toast.dismiss(t1);
-      const t2 = toast.loading('📜 Inscribing dark lore...', {
+    // Swap the message partway through — purely cosmetic, does not delay the request
+    const loreTimer = setTimeout(() => {
+      toast.loading('📜 Inscribing dark lore...', {
+        id: toastId,
         style: { background: '#120018', color: '#b44fff', border: '1px solid #330066', fontFamily: 'VT323, monospace', fontSize: '16px' },
       });
+    }, 1500);
 
-      const creature = await generateCreature(prompt);
+    try {
+      const creature = await generateCreature(prompt.trim());
 
-      toast.dismiss(t2);
       toast.success(`☠ ${creature.title} has been summoned!`, {
+        id: toastId,
         duration: 4000,
         style: { background: '#0a0010', color: '#ff6666', border: '1px solid #990000', fontFamily: 'VT323, monospace', fontSize: '18px' },
       });
@@ -62,19 +73,19 @@ export default function GenerationForm({ onCreatureGenerated }) {
       onCreatureGenerated(creature);
       setPrompt('');
     } catch (err) {
-      toast.dismiss(t1);
-      const msg = err?.response?.data?.detail || err.message || 'The void rejected your offering';
-      toast.error(`☠ ${msg}`, {
+      toast.error(`☠ ${errorMessage(err)}`, {
+        id: toastId,
         duration: 5000,
         style: { background: '#1a0000', color: '#ff4444', border: '1px solid #660000', fontFamily: 'VT323, monospace', fontSize: '16px' },
       });
     } finally {
+      clearTimeout(loreTimer);
       setLoading(false);
     }
   };
 
   const charCount = prompt.length;
-  const isValid = charCount >= 5 && charCount <= 500;
+  const isValid = prompt.trim().length >= MIN_PROMPT_LENGTH && charCount <= MAX_PROMPT_LENGTH;
 
   return (
     <div className="void-card relative rounded-lg p-6 card-corner-glow">
@@ -91,17 +102,16 @@ export default function GenerationForm({ onCreatureGenerated }) {
           <textarea
             id="prompt-input"
             value={prompt}
-            onChange={(e) => setPrompt(e.target.value.slice(0, 500))}
+            onChange={(e) => setPrompt(e.target.value.slice(0, MAX_PROMPT_LENGTH))}
             placeholder="Describe your creature... (e.g. A bone-reaper emerging from the rift between worlds)"
             rows={4}
             disabled={loading}
             className="w-full bg-void-950 border border-red-900/30 focus:border-red-700/60 rounded px-4 py-3 text-gray-200 font-body text-sm resize-none outline-none transition-all duration-200 placeholder-gray-600 focus:shadow-red-glow-sm disabled:opacity-50"
           />
           <span className={`absolute bottom-3 right-3 text-xs font-pixel
-            ${charCount > 450 ? 'text-red-400' : 'text-gray-600'}
-            ${charCount > 500 ? 'text-red-600 animate-pulse' : ''}
+            ${charCount >= MAX_PROMPT_LENGTH - 20 ? 'text-red-400' : 'text-gray-600'}
           `}>
-            {charCount}/500
+            {charCount}/{MAX_PROMPT_LENGTH}
           </span>
         </div>
 
@@ -137,10 +147,10 @@ export default function GenerationForm({ onCreatureGenerated }) {
           </button>
         </div>
 
-        {!isValid && charCount > 0 && charCount < 5 && (
+        {!isValid && charCount > 0 && prompt.trim().length < MIN_PROMPT_LENGTH && (
           <p className="flex items-center gap-1 text-xs text-yellow-600 mt-2 font-body">
             <AlertTriangle className="w-3 h-3" />
-            Need at least 5 characters
+            Need at least {MIN_PROMPT_LENGTH} characters
           </p>
         )}
       </div>
