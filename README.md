@@ -86,7 +86,7 @@ Void-Forge/
 - **Node.js** 20.19+ or 22.12+ — for frontend (required by Vite 8)
 - **Python** 3.9+ — for backend
 - **MongoDB** — a free [MongoDB Atlas](https://www.mongodb.com/cloud/atlas/register) M0 cluster (or a local MongoDB)
-- **HuggingFace API Key** — free at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens)
+- **HuggingFace API Key** — free at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens). Use a *Read* token, or a fine-grained token with **Make calls to Inference Providers** enabled
 - **OpenRouter API Key** — free at [openrouter.ai/keys](https://openrouter.ai/keys)
 
 ### Installation
@@ -185,7 +185,7 @@ Tests use the `void_forge_test` database and wipe it before every test, so never
 | Task | Provider | Model |
 |------|----------|-------|
 | Lore generation | OpenRouter | `meta-llama/llama-3.3-70b-instruct:nitro`, with free fallbacks |
-| Image generation | Hugging Face | `black-forest-labs/FLUX.1-schnell` |
+| Image generation | Hugging Face Inference Providers | `black-forest-labs/FLUX.1-schnell` |
 
 ### OpenRouter Fallback Chain
 Each model gets 10 seconds. If one is slow, rate-limited or unavailable, the backend tries the next:
@@ -197,6 +197,21 @@ Each model gets 10 seconds. If one is slow, rate-limited or unavailable, the bac
 6. Prompt-aware local fallback (no API needed)
 
 The models are listed in `OPENROUTER_MODELS` in `backend/generation.py`.
+
+### Image Generation
+Images are generated with the `huggingface_hub` client using `provider="auto"`, so Hugging Face routes each request to whichever provider currently serves FLUX.1-schnell. You can override the model or provider with the `HF_IMAGE_MODEL` and `HF_PROVIDER` environment variables.
+
+If image generation fails, the creature is still created with a placeholder image, and the app shows a warning with the reason:
+
+| Message mentions | What to do |
+|---|---|
+| `401` / API key | `HF_API_KEY` is wrong or missing on the server |
+| `403` / permission | Create a token with **Make calls to Inference Providers** enabled |
+| `402` / credits | Free monthly Inference Providers credits are used up. Wait for the reset or add billing on Hugging Face |
+| `404` / not available | The model isn't served by the chosen provider. Set `HF_PROVIDER=auto` or pick another model |
+| `429` / `503` | Rate limit or model warming up. Try again shortly |
+
+The full error is also printed in the backend logs (e.g. Render's **Logs** tab).
 
 ## ☁️ Deployment
 
@@ -250,6 +265,7 @@ VITE_API_URL = https://void-forge.onrender.com
 - **Notifications.** The loading message no longer gets stuck on errors, and the artificial 1.5 s delay before each request is gone.
 - **Security.** Deleting a creature requires the `X-Admin-Key` header matching `ADMIN_API_KEY`, and deleting is disabled when it isn't set. Allowed CORS origins come from `CORS_ORIGINS`.
 - **API.** `thumb_url` and `full_url` are now filled in.
+- **Image generation fix.** Images now go through Hugging Face Inference Providers with automatic provider routing, instead of a fixed endpoint that stopped serving the model. When generation fails, a valid placeholder is shown (the old fallback was a corrupt PNG that showed as a broken image), and the reason appears as a warning in the app.
 - **Tooling.** Added pytest API tests and fixed `run_backend.bat`, which didn't start the server. The keep-alive ping now runs only on Render.
 
 ## 📄 License

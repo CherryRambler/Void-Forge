@@ -70,6 +70,14 @@ export default function GenerationForm({ onCreatureGenerated }) {
         style: { background: '#0a0010', color: '#ff6666', border: '1px solid #990000', fontFamily: 'VT323, monospace', fontSize: '18px' },
       });
 
+      if (creature.image_warning) {
+        toast(`Image could not be generated, so a placeholder was used. ${creature.image_warning}`, {
+          icon: '⚠️',
+          duration: 10000,
+          style: { background: '#1a1000', color: '#fbbf24', border: '1px solid #92400e', fontFamily: 'VT323, monospace', fontSize: '16px' },
+        });
+      }
+
       onCreatureGenerated(creature);
       setPrompt('');
     } catch (err) {

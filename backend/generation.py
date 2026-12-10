@@ -3,9 +3,10 @@ import json
 import os
 import re
 import random
-import base64
+from io import BytesIO
 
-import httpx
+from typing import Optional
+
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
@@ -33,73 +34,108 @@ RARITY_TIERS = ["Common", "Rare", "Epic", "Legendary"]
 
 
 # ---------------------------------------------------------------------------
-# IMAGE GENERATION — Hugging Face FLUX.1-schnell
+# IMAGE GENERATION — Hugging Face Inference Providers
 # ---------------------------------------------------------------------------
+
+# The model and provider can be changed without touching code.
+# provider="auto" lets Hugging Face route to whichever provider currently
+# serves the model (hf-inference, fal-ai, replicate, ...), so the app keeps
+# working when a model moves between providers.
+HF_IMAGE_MODEL = os.getenv("HF_IMAGE_MODEL", "black-forest-labs/FLUX.1-schnell")
+HF_PROVIDER    = os.getenv("HF_PROVIDER", "auto")
+HF_TIMEOUT     = 50.0   # keep below the 75s limit on the whole /generate request
+
+IMAGE_STYLE_PREFIX = (
+    "pixel art sprite, 16-bit, retro game, sharp edges, no blur, "
+    "dark fantasy creature, glowing eyes, black background, centered, "
+)
+
+
+class ImageGenerationError(Exception):
+    """Image generation failed; the message is safe to show to users."""
+
+
+def _describe_hf_error(e: Exception) -> str:
+    status = getattr(getattr(e, "response", None), "status_code", None)
+    if status == 401:
+        return "Hugging Face rejected the API key (401). Check HF_API_KEY."
+    if status == 402:
+        return "Hugging Face free credits are used up for this month (402)."
+    if status == 403:
+        return ("Hugging Face API key lacks permission (403). Create a token with "
+                "'Make calls to Inference Providers' enabled.")
+    if status == 404:
+        return f"Model {HF_IMAGE_MODEL} is not available from provider '{HF_PROVIDER}' (404)."
+    if status == 429:
+        return "Hugging Face rate limit reached (429). Try again in a minute."
+    if status == 503:
+        return "Image model is loading or overloaded (503). Try again shortly."
+    text = str(e).splitlines()[0] if str(e) else type(e).__name__
+    return f"Hugging Face error{f' ({status})' if status else ''}: {text[:200]}"
+
+
+def _text_to_image_sync(prompt: str) -> bytes:
+    from huggingface_hub import InferenceClient  # imported lazily: heavy module
+
+    client = InferenceClient(provider=HF_PROVIDER, api_key=HF_API_KEY, timeout=HF_TIMEOUT)
+    image = client.text_to_image(
+        IMAGE_STYLE_PREFIX + prompt,
+        model=HF_IMAGE_MODEL,
+        num_inference_steps=4,   # FLUX.1-schnell is distilled for 1-4 steps
+    )
+    buf = BytesIO()
+    image.save(buf, format="PNG")
+    return buf.getvalue()
+
 
 async def generate_image_huggingface(prompt: str) -> bytes:
-    """
-    Generate image using HF router with FLUX.1-schnell.
-    Free, Apache-2.0 licensed, only needs 4 steps.
-    """
+    """Generate a creature image with FLUX.1-schnell via Hugging Face."""
     if not HF_API_KEY:
-        raise ValueError("HF_API_KEY not set in .env")
-
-    model   = "black-forest-labs/FLUX.1-schnell"
-    api_url = f"https://router.huggingface.co/hf-inference/models/{model}"
-
-    headers = {
-        "Authorization": f"Bearer {HF_API_KEY}",
-        "Content-Type":  "application/json",
-    }
-
-    full_prompt = (
-        "pixel art sprite, 16-bit, retro game, sharp edges, no blur, "
-        "dark fantasy creature, glowing eyes, black background, centered, "
-        + prompt
-    )
-
-    payload = {
-        "inputs": full_prompt,
-        "parameters": {
-            "num_inference_steps": 4,
-            "guidance_scale": 0.0,
-        }
-    }
-
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        response = await client.post(api_url, headers=headers, json=payload)
-
-        content_type = response.headers.get("content-type", "")
-
-        if response.status_code != 200:
-            raise ValueError(
-                f"HuggingFace API error ({response.status_code}): {response.text[:300]}"
-            )
-
-        if "image" not in content_type:
-            raise ValueError(
-                f"HuggingFace returned non-image "
-                f"(content-type: {content_type}): {response.text[:300]}"
-            )
-
-        content = response.content
-
-        if not (content[:8] == b'\x89PNG\r\n\x1a\n' or content[:2] == b'\xff\xd8'):
-            raise ValueError("HuggingFace response is not a valid PNG or JPEG.")
-
-        return content
+        raise ImageGenerationError("HF_API_KEY is not set on the server.")
+    try:
+        # huggingface_hub's client is synchronous; run it off the event loop.
+        return await asyncio.to_thread(_text_to_image_sync, prompt)
+    except ImageGenerationError:
+        raise
+    except Exception as e:
+        raise ImageGenerationError(_describe_hf_error(e)) from e
 
 
 # ---------------------------------------------------------------------------
-# FALLBACK IMAGE
+# FALLBACK IMAGE — a valid placeholder shown when generation fails
 # ---------------------------------------------------------------------------
+
+# 12x12 pixel-art question mark
+_PLACEHOLDER_GLYPH = [
+    "....####....",
+    "...######...",
+    "..##....##..",
+    "..##....##..",
+    ".......##...",
+    "......##....",
+    ".....##.....",
+    ".....##.....",
+    "............",
+    ".....##.....",
+    ".....##.....",
+    "............",
+]
+
 
 def generate_fallback_image() -> bytes:
-    """Return a simple black 64x64 PNG if image generation fails."""
-    return base64.b64decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAQAAAAAYLlVAAAA"
-        "B0lEQVR4nGNgGAWjYBSMglEwCkYGAB0AAQABDQottAAAAABJRU5ErkJggg=="
-    )
+    """Return a 1024x1024 PNG placeholder (dark background, red pixel '?')."""
+    from PIL import Image
+
+    size = 16
+    img = Image.new("RGB", (size, size), (10, 0, 16))
+    for y, row in enumerate(_PLACEHOLDER_GLYPH):
+        for x, ch in enumerate(row):
+            if ch == "#":
+                img.putpixel((x + 2, y + 2), (153, 27, 27))
+    img = img.resize((1024, 1024), Image.Resampling.NEAREST)
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 # ---------------------------------------------------------------------------
@@ -305,7 +341,7 @@ async def generate_creature(prompt: str) -> dict:
     image_task = asyncio.create_task(_safe_generate_image(prompt))
     lore_task  = asyncio.create_task(_safe_generate_lore(prompt))
 
-    image_bytes, lore = await asyncio.gather(image_task, lore_task)
+    (image_bytes, image_error), lore = await asyncio.gather(image_task, lore_task)
 
     # --- PROCESS IMAGE ---
     try:
@@ -315,8 +351,9 @@ async def generate_creature(prompt: str) -> dict:
         images = {"full": image_bytes, "thumb": image_bytes}
 
     return {
-        "lore":   normalize_lore(lore, prompt),
-        "images": images
+        "lore":        normalize_lore(lore, prompt),
+        "images":      images,
+        "image_error": image_error,   # None when the real image was generated
     }
 
 
@@ -381,16 +418,20 @@ def normalize_lore(raw, prompt: str = "") -> dict:
     return lore
 
 
-async def _safe_generate_image(prompt: str) -> bytes:
+async def _safe_generate_image(prompt: str) -> tuple[bytes, Optional[str]]:
+    """Returns (image_bytes, error_message). On failure, a placeholder image."""
     try:
-        print("Generating image (Hugging Face)...")
+        print(f"Generating image ({HF_IMAGE_MODEL} via provider '{HF_PROVIDER}')...")
         result = await generate_image_huggingface(prompt)
         print("Image generated successfully.")
-        return result
+        return result, None
     except Exception as e:
-        print(f"Image failed: {e}")
+        reason = str(e) if isinstance(e, ImageGenerationError) else _describe_hf_error(e)
+        print(f"Image failed: {reason}")
+        if e.__cause__ is not None:
+            print(f"  Cause: {e.__cause__!r}")
         print("Using fallback image.")
-        return generate_fallback_image()
+        return generate_fallback_image(), reason
 
 
 async def _safe_generate_lore(prompt: str) -> dict:

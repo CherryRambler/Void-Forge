@@ -51,6 +51,10 @@ class CreatureResponse(BaseModel):
     thumb_url: str
     full_url:  str
 
+    # Set only by POST /generate when image generation failed and a
+    # placeholder image was used; explains why.
+    image_warning: Optional[str] = None
+
 
 class CreatureListResponse(BaseModel):
     total:     int

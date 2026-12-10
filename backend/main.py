@@ -86,7 +86,7 @@ async def generate(request: GenerateRequest):
     prompt = request.prompt
 
     try:
-        result = await asyncio.wait_for(generate_creature(prompt), timeout=60)
+        result = await asyncio.wait_for(generate_creature(prompt), timeout=75)
     except asyncio.TimeoutError:
         raise HTTPException(status_code=504, detail="Generation timed out.")
     except ValueError as e:
@@ -122,7 +122,10 @@ async def generate(request: GenerateRequest):
         traceback.print_exc()
         raise HTTPException(status_code=500, detail="Database insert failed.")
 
-    return _creature_to_response(doc)
+    response = _creature_to_response(doc)
+    # Tell the user why they got a placeholder instead of their creature's image.
+    response["image_warning"] = result.get("image_error")
+    return response
 
 
 # ---------------------------------------------------------------------------
